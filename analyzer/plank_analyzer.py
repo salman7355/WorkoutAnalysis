@@ -1,111 +1,98 @@
-import cv2
 import mediapipe as mp
-from typing import List, Tuple
+import numpy as np
 
-from .pose_utils import calculate_angle, pick_visible_side, get_joint_positions
+from utils.form_utils import hip_offset, knee, neck
+from utils.pose_utils import calculate_angle, pick_visible_side, get_joint_positions
+from utils.video_utils import detect_poses
 
 mp_pose = mp.solutions.pose
 
-# Hip angle (shoulder-hip-ankle) must be at least this close to straight
-# (180 = perfectly straight) to count as aligned. Same idea as the push-up
-# back-sag check, but here it's evaluated continuously over time, not
-# per-rep, since a plank has no reps.
-ALIGNMENT_ANGLE_THRESHOLD = 160
-
+ALIGNMENT_ANGLE_THRESHOLD = 160  # shoulder-hip-ankle; 180 = straight
+MAX_BODY_SLOPE = 35              # shoulder-ankle line, degrees from horizontal
 MIN_ISSUE_DURATION_SEC = 1.5
 
-ISSUE_TIP = (
-    "Keep your body in a straight line from shoulders to ankles - "
-    "avoid letting your hips sag or pike up."
-)
+TIPS = {
+    "hips_sagging": "Your hips are dropping. Squeeze your glutes and brace your core.",
+    "hips_too_high": "Lower your hips until your body is one straight line.",
+    "knees_bent": "Straighten your legs and push back through your heels.",
+    "head_dropping": "Keep your neck in line with your back; look at the floor just ahead.",
+    "shoulders_not_over_elbows": "Stack your shoulders directly over your elbows (or wrists).",
+}
 
 
 def analyze_plank_video(video_path: str) -> dict:
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise ValueError(f"Could not open video: {video_path}")
+    fps, width, height, poses = detect_poses(video_path)
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    pose = mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5)
+    # One entry per frame: set of faults (empty = good), or None = not planking
+    states = []
 
-    frame_index = 0
-    frame_records: List[Tuple[float, bool]] = []  
-
-    while cap.isOpened():
-        success, frame = cap.read()
-        if not success:
-            break
-
-        image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = pose.process(image_rgb)
-        timestamp = frame_index / fps
-        frame_index += 1
-
-        if not results.pose_landmarks:
+    for landmarks in poses:
+        if landmarks is None:
+            states.append(None)
             continue
 
-        landmarks = results.pose_landmarks.landmark
         side = pick_visible_side(landmarks, mp_pose)
-        joints = get_joint_positions(landmarks, mp_pose, side)
+        joints = get_joint_positions(landmarks, mp_pose, side, width, height)
 
-        hip_angle = calculate_angle(joints["shoulder"], joints["hip"], joints["ankle"])
-        is_aligned = hip_angle >= ALIGNMENT_ANGLE_THRESHOLD
+        dx = abs(joints["ankle"][0] - joints["shoulder"][0])
+        dy = abs(joints["ankle"][1] - joints["shoulder"][1])
+        if np.degrees(np.arctan2(dy, dx)) > MAX_BODY_SLOPE:
+            states.append(None)  # standing, getting into position, etc.
+            continue
 
-        frame_records.append((timestamp, is_aligned))
+        faults = set()
+        if calculate_angle(joints["shoulder"], joints["hip"], joints["ankle"]) < ALIGNMENT_ANGLE_THRESHOLD:
+            faults.add("hips_sagging" if hip_offset(joints) > 0 else "hips_too_high")
+        if knee(joints) < 155:
+            faults.add("knees_bent")
+        if neck(joints) < 140:
+            faults.add("head_dropping")
+        upper_arm = np.linalg.norm(np.subtract(joints["shoulder"], joints["elbow"]))
+        if abs(joints["shoulder"][0] - joints["elbow"][0]) > 0.4 * upper_arm:
+            faults.add("shoulders_not_over_elbows")
+        states.append(faults)
 
-    cap.release()
-    pose.close()
+    held = sum(1 for s in states if s is not None)
+    if held == 0:
+        raise ValueError("No plank position detected in video")
+    aligned = sum(1 for s in states if s is not None and not s)
 
-    if not frame_records:
-        raise ValueError("No pose detected in video")
-
-    total_hold_seconds = frame_records[-1][0] - frame_records[0][0]
-    aligned_frame_count = sum(1 for _, aligned in frame_records if aligned)
-    aligned_seconds = aligned_frame_count / fps
-    misaligned_seconds = max(0.0, total_hold_seconds - aligned_seconds)
-
-    form_score_percent = (
-        round((aligned_seconds / total_hold_seconds) * 100, 1)
-        if total_hold_seconds > 0
-        else 0.0
-    )
+    score = round(aligned / held * 100, 1)
+    if score >= 90:
+        summary = "Rock solid plank! Keep holding that standard."
+    elif score >= 60:
+        summary = "Good effort. Clean up the notes below and you'll nail it."
+    else:
+        summary = "Nice work showing up. Try shorter holds with perfect form first."
 
     return {
+        "type": "hold",
         "exercise": "plank",
-        "totalHoldSeconds": round(total_hold_seconds, 1),
-        "alignedSeconds": round(aligned_seconds, 1),
-        "misalignedSeconds": round(misaligned_seconds, 1),
-        "formScorePercent": form_score_percent,
-        "issues": _extract_issue_segments(frame_records),
+        "totalHoldSeconds": round(held / fps, 1),
+        "alignedSeconds": round(aligned / fps, 1),
+        "misalignedSeconds": round((held - aligned) / fps, 1),
+        "formScorePercent": score,
+        "summary": summary,
+        "issues": _extract_issue_segments(states, fps),
     }
 
 
-def _extract_issue_segments(frame_records: List[Tuple[float, bool]]) -> list:
-    """Merges consecutive misaligned frames into segments, dropping ones
-    too short to be real bad form rather than a single noisy frame."""
+def _extract_issue_segments(states: list, fps: float) -> list:
+    """For each fault, merge consecutive frames and drop very short runs."""
     segments = []
-    segment_start = None
-
-    for timestamp, aligned in frame_records:
-        if not aligned and segment_start is None:
-            segment_start = timestamp
-        elif aligned and segment_start is not None:
-            _maybe_add_segment(segments, segment_start, timestamp)
-            segment_start = None
-
-    if segment_start is not None:
-        _maybe_add_segment(segments, segment_start, frame_records[-1][0])
-
-    return segments
-
-
-def _maybe_add_segment(segments: list, start: float, end: float) -> None:
-    if end - start >= MIN_ISSUE_DURATION_SEC:
-        segments.append(
-            {
-                "startSec": round(start, 1),
-                "endSec": round(end, 1),
-                "issue": "hips_not_aligned",
-                "tip": ISSUE_TIP,
-            }
-        )
+    for issue, tip in TIPS.items():
+        start = None
+        for i, state in enumerate(states + [None]):
+            present = state is not None and issue in state
+            if present and start is None:
+                start = i
+            elif not present and start is not None:
+                if (i - start) / fps >= MIN_ISSUE_DURATION_SEC:
+                    segments.append({
+                        "startSec": round(start / fps, 1),
+                        "endSec": round(i / fps, 1),
+                        "issue": issue,
+                        "tip": tip,
+                    })
+                start = None
+    return sorted(segments, key=lambda s: s["startSec"])
